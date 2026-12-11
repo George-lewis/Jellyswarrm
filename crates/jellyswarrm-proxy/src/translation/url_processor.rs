@@ -13,13 +13,15 @@ use crate::{
     media::storage::{MediaMapping, MediaVersionMember},
     media::MediaStorageService,
     playback::PlaybackRegistry,
-    protocol::url::{contains_id, decoded_path_segments, is_id_like, replace_id},
+    protocol::url::{
+        contains_id, contains_id_at_offset, decoded_path_segments, is_id_like, replace_id,
+    },
     servers::storage::Server,
 };
 use std::sync::Arc;
 
 use crate::protocol::routes::{
-    matches_case_insensitive, API_KEY_QUERY_TAGS, MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS,
+    matches_case_insensitive, media_id_path_tags, API_KEY_QUERY_TAGS, MEDIA_ID_QUERY_TAGS,
     USER_ID_PATH_TAGS, USER_ID_QUERY_TAGS,
 };
 
@@ -263,8 +265,8 @@ impl UrlProcessor {
         // rewriting the item (item/source IDs may be identical on the backend).
         let source_id = path_media_source_id(url);
         let selected_source = selected_media_source(url)?;
-        for &path_segment in MEDIA_ID_PATH_TAGS {
-            if let Some(media_id) = contains_id(url, path_segment) {
+        for (path_segment, offset) in media_id_path_tags() {
+            if let Some(media_id) = contains_id_at_offset(url, path_segment, offset) {
                 if let Some(source) = selected_source.as_deref() {
                     if let Some(group) = self
                         .media_storage

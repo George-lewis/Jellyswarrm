@@ -7,8 +7,10 @@ use crate::{
         VirtualLibraryAccessScope, VirtualLibraryResolution, VirtualLibraryService,
     },
     media::storage::{MediaMapping, MediaStorageService, MediaVersionMember},
-    protocol::routes::{matches_case_insensitive, MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS},
-    protocol::url::contains_id,
+    protocol::routes::{
+        matches_case_insensitive, media_id_path_tags, MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS,
+    },
+    protocol::url::{contains_id, contains_id_at_offset},
     servers::compare_routes,
     servers::{Server, ServerStorageService},
     translation::url_processor::selected_media_source,
@@ -61,8 +63,8 @@ impl UrlSelection {
         scope: Option<&VirtualLibraryAccessScope>,
     ) -> Result<Option<Server>> {
         if let Some(scope) = scope {
-            for tag in MEDIA_ID_PATH_TAGS {
-                if let Some(id) = contains_id(url, tag) {
+            for (tag, offset) in media_id_path_tags() {
+                if let Some(id) = contains_id_at_offset(url, tag, offset) {
                     self.validate_media_access(&id.into(), scope).await?;
                 }
             }
@@ -106,8 +108,8 @@ impl UrlSelection {
                 return Ok(Some(server));
             }
         }
-        for tag in MEDIA_ID_PATH_TAGS {
-            if let Some(id) = contains_id(url, tag) {
+        for (tag, offset) in media_id_path_tags() {
+            if let Some(id) = contains_id_at_offset(url, tag, offset) {
                 if let Some(server) = self.server_from_media_id(&id.into(), scope).await? {
                     return Ok(Some(server));
                 }

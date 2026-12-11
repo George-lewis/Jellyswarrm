@@ -119,10 +119,10 @@ impl RequestContext {
         analysis: Option<&crate::translation::request_analyzer::RequestBodyAnalysisResult>,
         urls: &super::selection::UrlSelection,
     ) -> Result<(), super::routing::RoutingError> {
-        use crate::protocol::routes::{MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS};
+        use crate::protocol::routes::{media_id_path_tags, MEDIA_ID_QUERY_TAGS};
         if let Some(scope) = &self.access_scope {
-            for tag in MEDIA_ID_PATH_TAGS {
-                if let Some(id) = crate::protocol::url::contains_id(url, tag) {
+            for (tag, offset) in media_id_path_tags() {
+                if let Some(id) = crate::protocol::url::contains_id_at_offset(url, tag, offset) {
                     urls.validate_media_access(&id.into(), scope).await?;
                 }
             }

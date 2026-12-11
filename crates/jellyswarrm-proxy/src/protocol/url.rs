@@ -49,17 +49,35 @@ pub(crate) fn decoded_path_segments(path: &str) -> Vec<String> {
 }
 
 pub(crate) fn contains_id(url: &Url, name: &str) -> Option<String> {
+    contains_id_at_offset(url, name, 1)
+}
+
+/// Finds an ID-like path segment `offset` segments after the (possibly
+/// multi-segment) tag `name`.
+///
+/// Most Jellyfin routes put the ID directly after a literal tag
+/// (`/Items/{itemId}`), which is `offset == 1`. Some plugin routes address a
+/// resource by two IDs at once -- Jellyfin Enhanced uses
+/// `/JellyfinEnhanced/watch-progress/{userId}/{itemId}` -- so the item ID sits
+/// at `offset == 2` with the user ID in between. A plain "tag then ID" match
+/// cannot reach it, because the segment before it is itself an ID rather than
+/// a literal.
+pub(crate) fn contains_id_at_offset(url: &Url, name: &str, offset: usize) -> Option<String> {
+    if offset == 0 {
+        return None;
+    }
     let tags = name.split('/').collect::<Vec<_>>();
+    let id_index = tags.len() + offset - 1;
     decoded_path_segments(url.path())
-        .windows(tags.len() + 1)
+        .windows(id_index + 1)
         .find(|parts| {
             parts
                 .iter()
                 .zip(&tags)
                 .all(|(part, tag)| part.eq_ignore_ascii_case(tag))
-                && is_id_like(&parts[tags.len()])
+                && is_id_like(&parts[id_index])
         })
-        .map(|parts| parts[tags.len()].clone())
+        .map(|parts| parts[id_index].clone())
 }
 
 pub(crate) fn replace_id(url: Url, original: &str, replacement: &str) -> Url {
@@ -112,6 +130,41 @@ pub(crate) fn ensure_query_list_value(url: &mut Url, expected_key: &str, value: 
     pairs.retain(|(key, _)| !key.eq_ignore_ascii_case(expected_key));
     pairs.push((expected_key.to_string(), values.join(",")));
     url.query_pairs_mut().clear().extend_pairs(pairs);
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use super::*;
+
+    #[test]
+    fn contains_id_at_offset_reaches_an_id_behind_another_id() {
+        // /JellyfinEnhanced/watch-progress/{userId}/{itemId}
+        let url = Url::parse(
+            "https://example.com/JellyfinEnhanced/watch-progress/\
+             8502fd20-3583-4ea0-b058-ed4b4fc78e7b/0ac31223-37b9-4e40-bf48-79c473d07aca",
+        )
+        .unwrap();
+        assert_eq!(
+            contains_id_at_offset(&url, "watch-progress", 1).as_deref(),
+            Some("8502fd20-3583-4ea0-b058-ed4b4fc78e7b")
+        );
+        assert_eq!(
+            contains_id_at_offset(&url, "watch-progress", 2).as_deref(),
+            Some("0ac31223-37b9-4e40-bf48-79c473d07aca")
+        );
+        // Running past the end of the path, or offset 0, must not panic.
+        assert_eq!(contains_id_at_offset(&url, "watch-progress", 3), None);
+        assert_eq!(contains_id_at_offset(&url, "watch-progress", 0), None);
+        // offset 1 is contains_id, including multi-segment tags.
+        let url = Url::parse(
+            "https://example.com/Items/RemoteSearch/Apply/0ac31223-37b9-4e40-bf48-79c473d07aca",
+        )
+        .unwrap();
+        assert_eq!(
+            contains_id_at_offset(&url, "Items/RemoteSearch/Apply", 1),
+            contains_id(&url, "Items/RemoteSearch/Apply")
+        );
+    }
 }
 
 #[cfg(test)]
