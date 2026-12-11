@@ -133,6 +133,39 @@ impl ResponseProcessor {
         Ok(true)
     }
 
+    /// Jellyfin Enhanced's bootstrap carries the backend's ID for the caller
+    /// as `UserId`, and the client discards the whole payload unless it equals
+    /// its own (virtual) ID: "Bootstrap response is for a different user".
+    /// Best effort: an ID with no unique local owner is left as it is, which
+    /// only costs the client its per-endpoint fallback.
+    pub(crate) async fn remap_bootstrap_user(
+        &self,
+        payload: &mut Value,
+        server: &Server,
+    ) -> Result<bool, sqlx::Error> {
+        let Some((_, value)) = payload.as_object_mut().and_then(|object| {
+            object
+                .iter_mut()
+                .find(|(key, _)| key.eq_ignore_ascii_case("UserId"))
+        }) else {
+            return Ok(false);
+        };
+        let Some(original_id) = value.as_str() else {
+            return Ok(false);
+        };
+        match self
+            .user_authorization
+            .virtual_user_id_for_backend(server.id, original_id)
+            .await?
+        {
+            Some(virtual_id) => {
+                *value = Value::String(virtual_id);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     async fn remap_delivery_url(
         &self,
         value: &str,
@@ -156,6 +189,9 @@ pub(crate) enum ResponseProcessingProfile {
     Media,
     BestEffortMedia,
     PlaylistPermissions,
+    /// Jellyfin Enhanced's `/JellyfinEnhanced/bootstrap`: media IDs as usual,
+    /// plus the payload's top-level `UserId` (see `remap_bootstrap_user`).
+    PluginBootstrap,
     Disabled,
 }
 
@@ -182,6 +218,8 @@ impl ResponseProcessingProfile {
         };
         if method == hyper::Method::GET && permission_read {
             Self::PlaylistPermissions
+        } else if method == hyper::Method::GET && is_plugin_bootstrap(&segments) {
+            Self::PluginBootstrap
         } else {
             Self::BestEffortMedia
         }
@@ -199,6 +237,7 @@ impl ResponseProcessingContext {
             ResponseProcessingProfile::Media
                 | ResponseProcessingProfile::BestEffortMedia
                 | ResponseProcessingProfile::PlaylistPermissions
+                | ResponseProcessingProfile::PluginBootstrap
         )
     }
 }
@@ -393,6 +432,12 @@ fn is_legacy_unmapped_media_id_field(json_context: &JsonProcessingContext) -> bo
     is_user_data_item_id || is_media_source_etag
 }
 
+fn is_plugin_bootstrap(segments: &[String]) -> bool {
+    matches!(segments, [plugin, endpoint]
+        if plugin.eq_ignore_ascii_case("JellyfinEnhanced")
+            && endpoint.eq_ignore_ascii_case("bootstrap"))
+}
+
 /// Jellyfin Enhanced's `/JellyfinEnhanced/bootstrap` lists its script groups
 /// as `ComponentGroups: [{"id": "arr-links", "after": ["tags"], ...}]`. Those
 /// ids are plugin module names, not media IDs. Virtualizing them mints a
@@ -505,6 +550,34 @@ mod tests {
             let profile = ResponseProcessingProfile::for_proxy_request(&method, path);
             assert_eq!(profile, ResponseProcessingProfile::BestEffortMedia);
             assert!(!profile.requires_json());
+        }
+    }
+
+    #[test]
+    fn only_enhanced_bootstrap_reads_use_the_bootstrap_profile() {
+        for path in [
+            "/JellyfinEnhanced/bootstrap",
+            "/jellyfinenhanced/Bootstrap/",
+        ] {
+            let profile = ResponseProcessingProfile::for_proxy_request(&hyper::Method::GET, path);
+            assert_eq!(
+                profile,
+                ResponseProcessingProfile::PluginBootstrap,
+                "{path}"
+            );
+            assert!(!profile.requires_json());
+        }
+        for (method, path) in [
+            (hyper::Method::POST, "/JellyfinEnhanced/bootstrap"),
+            (hyper::Method::GET, "/JellyfinEnhanced/public-config"),
+            (hyper::Method::GET, "/JellyfinEnhanced/bootstrap/extra"),
+            (hyper::Method::GET, "/Other/bootstrap"),
+        ] {
+            assert_eq!(
+                ResponseProcessingProfile::for_proxy_request(&method, path),
+                ResponseProcessingProfile::BestEffortMedia,
+                "{method} {path}"
+            );
         }
     }
 }

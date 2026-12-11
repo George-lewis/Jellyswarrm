@@ -68,6 +68,15 @@ impl ProxyProcessors {
                         error!("Failed to process playlist sharing response: {error}");
                         ProcessingError::Playlist(error)
                     })?
+            } else if context.profile == ResponseProcessingProfile::PluginBootstrap {
+                // Best effort: a lookup failure must not fail the response.
+                self.response_processor
+                    .remap_bootstrap_user(payload, &context.server)
+                    .await
+                    .unwrap_or_else(|error| {
+                        error!("Failed to translate plugin bootstrap user: {error}");
+                        false
+                    })
             } else {
                 false
             };

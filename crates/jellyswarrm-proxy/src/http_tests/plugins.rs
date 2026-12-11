@@ -8,7 +8,7 @@ use wiremock::{
 };
 
 contract_test!(
-    enhanced_bootstrap_keeps_component_group_ids,
+    enhanced_bootstrap_is_addressed_to_caller_and_keeps_component_group_ids,
     enhanced_bootstrap_contract
 );
 
@@ -24,6 +24,7 @@ async fn enhanced_bootstrap_contract() {
         .and(path("/JellyfinEnhanced/bootstrap"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "Version": "12.19.0.0",
+            "UserId": "backend-user-0",
             "PublicConfig": {},
             "ComponentGroups": groups,
             "Prefetched": {"ActiveStreamSessions": [{"Id": original}]}
@@ -45,6 +46,9 @@ async fn enhanced_bootstrap_contract() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = response.json().await.unwrap();
 
+    // Enhanced discards the whole payload unless UserId is the caller's own
+    // (virtual) ID ("Bootstrap response is for a different user").
+    assert_eq!(body["UserId"], f.user.id.to_string());
     assert_eq!(body["ComponentGroups"], groups);
     assert_eq!(
         body["Prefetched"]["ActiveStreamSessions"][0]["Id"],
