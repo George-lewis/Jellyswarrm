@@ -277,6 +277,7 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
         if context.rewrites_media_fields()
             && RESPONSE_MEDIA_ID_FIELDS.contains(&json_context.key)
             && !is_legacy_unmapped_media_id_field(json_context)
+            && !is_plugin_component_group_id(json_context)
         {
             if let Some(id) = value
                 .as_str()
@@ -390,6 +391,19 @@ fn is_legacy_unmapped_media_id_field(json_context: &JsonProcessingContext) -> bo
             .any(|segment| segment.eq_ignore_ascii_case("MediaSources"));
 
     is_user_data_item_id || is_media_source_etag
+}
+
+/// Jellyfin Enhanced's `/JellyfinEnhanced/bootstrap` lists its script groups
+/// as `ComponentGroups: [{"id": "arr-links", "after": ["tags"], ...}]`. Those
+/// ids are plugin module names, not media IDs. Virtualizing them mints a
+/// permanent `media_mappings` row per name, and the client then rejects the
+/// whole group list (its `after` references no longer match), falling back to
+/// loading every component script at once. Jellyfin itself has no
+/// `ComponentGroups` field, so matching the path segment is enough.
+fn is_plugin_component_group_id(json_context: &JsonProcessingContext) -> bool {
+    json_context.key.eq_ignore_ascii_case("id")
+        && path_segments(&json_context.parent_path)
+            .any(|segment| segment.eq_ignore_ascii_case("ComponentGroups"))
 }
 
 fn last_segment(path: &str) -> &str {

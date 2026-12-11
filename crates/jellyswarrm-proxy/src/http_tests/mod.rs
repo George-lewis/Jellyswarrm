@@ -45,6 +45,7 @@ mod kodi;
 mod live_tv;
 mod mutations;
 mod pipeline;
+mod plugins;
 mod preferences;
 mod resources;
 mod sessions;
