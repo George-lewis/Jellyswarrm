@@ -44,7 +44,7 @@ impl ClientSession {
         let last_playback = self
             .last_playback
             .map_or_else(|| json!(JELLYFIN_MIN_DATE), |d| json!(d));
-        json!({
+        let mut dto = json!({
             "Id": self.id, "UserId": self.user_id, "UserName": self.user_name,
             "ServerId": server_id, "DeviceId": self.device.device_id,
             "DeviceName": self.device.device, "Client": self.device.client,
@@ -56,7 +56,14 @@ impl ClientSession {
             "PlayState": self.play_state, "NowPlayingItem": self.now_playing,
             "NowViewingItem": self.now_viewing, "NowPlayingQueue": self.queue,
             "HasCustomDeviceName": false
-        })
+        });
+        // Jellyfin omits null fields, and clients rely on it: jellyfin-rpc reads
+        // `session.get('NowPlayingItem', {})`, gets None for an explicit null and
+        // its presence loop dies on the first idle session.
+        if let Value::Object(fields) = &mut dto {
+            fields.retain(|_, v| !v.is_null());
+        }
+        dto
     }
 }
 
@@ -126,7 +133,17 @@ impl ClientSessionService {
                             }
                         }
                     }
-                    pending.extend(object.values());
+                    // A media source reuses its item's Id but carries the file
+                    // name and `Type: "Default"`. Walking it after the item (or a
+                    // PlaybackInfo response, which holds only sources) would
+                    // replace the item's metadata, so NowPlayingItem would show a
+                    // file name and clients filtering on Type would ignore it.
+                    pending.extend(
+                        object
+                            .iter()
+                            .filter(|(key, _)| !key.eq_ignore_ascii_case("MediaSources"))
+                            .map(|(_, child)| child),
+                    );
                 }
                 _ => {}
             }
@@ -517,6 +534,47 @@ mod tests {
             .last_activity = Utc::now() - Duration::seconds(SESSION_TTL_SECONDS + 1);
         assert_eq!(service.for_user("user").await.len(), 1);
     }
+    #[tokio::test]
+    async fn idle_sessions_omit_null_fields_like_jellyfin() {
+        let service = ClientSessionService::new(ConnectionHub::default());
+        let id = service.ensure(&user(), "secret", None).await;
+        let dto = service
+            .get(&id)
+            .await
+            .unwrap()
+            .dto("proxy", &service.connections);
+        let fields = dto.as_object().unwrap();
+        assert!(!fields.contains_key("NowPlayingItem"));
+        assert!(!fields.contains_key("NowViewingItem"));
+        assert!(fields.values().all(|v| !v.is_null()));
+        assert_eq!(fields["UserId"], "user");
+    }
+
+    #[tokio::test]
+    async fn media_sources_do_not_replace_their_item_metadata() {
+        let service = ClientSessionService::new(ConnectionHub::default());
+        let id = service.ensure(&user(), "secret", None).await;
+        let source = json!({"Id":"item", "Name":"Show - S01E01 [Bluray-1080p]", "Type":"Default"});
+        // Item first, then its sources in the same response.
+        service
+            .cache_media_response(
+                "secret",
+                &json!({"Items":[{
+                    "Id":"item", "Name":"The Old Grist Mill", "Type":"Episode",
+                    "MediaSources":[source.clone()]
+                }]}),
+            )
+            .await;
+        // A PlaybackInfo response holds only sources.
+        service
+            .cache_media_response("secret", &json!({"MediaSources":[source]}))
+            .await;
+        service.report(&id, false, &json!({"ItemId":"item"})).await;
+        let current = service.get(&id).await.unwrap();
+        assert_eq!(current.now_playing["Name"], "The Old Grist Mill");
+        assert_eq!(current.now_playing["Type"], "Episode");
+    }
+
     #[tokio::test]
     async fn metadata_is_scoped_sanitized_and_late_stops_do_not_clear_new_playback() {
         let service = ClientSessionService::new(ConnectionHub::default());
