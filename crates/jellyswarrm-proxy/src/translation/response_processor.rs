@@ -7,6 +7,7 @@ use tracing::debug;
 use crate::{
     auth::UserAuthorizationService,
     media::MediaStorageService,
+    protocol::url::is_id_like,
     servers::storage::Server,
     translation::{
         delivery_urls::DeliveryUrlTranslator,
@@ -161,6 +162,17 @@ pub(crate) enum ResponseProcessingProfile {
 impl ResponseProcessingProfile {
     pub(crate) fn for_proxy_request(method: &hyper::Method, path: &str) -> Self {
         let segments = crate::protocol::url::decoded_path_segments(path.trim_end_matches('/'));
+        // Files under /web are jellyfin-web's own static assets. Some are JSON
+        // -- /web/config.json lists themes as {"name": "Dark", "id": "dark"} --
+        // and rewriting their `id` fields virtualizes the theme ids, so the
+        // client requests /web/themes/<guid>/theme.css, gets a 404 and renders
+        // with no stylesheet at all.
+        if segments
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case("web"))
+        {
+            return Self::Disabled;
+        }
         let permission_read = match segments.as_slice() {
             [tag, _] => tag.eq_ignore_ascii_case("Playlists"),
             [tag, _, users] | [tag, _, users, _] => {
@@ -210,7 +222,12 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
             && (MEDIA_ID_ARRAY_FIELDS.contains(last_segment(&json_context.parent_path))
                 || MEDIA_ID_LIST_PARENT_FIELDS.contains(last_segment(&json_context.parent_path)))
         {
-            if let Some(id) = value.as_str().map(str::to_string) {
+            let parent = last_segment(&json_context.parent_path);
+            if let Some(id) = value
+                .as_str()
+                .filter(|id| is_mappable_media_id(parent, id))
+                .map(str::to_string)
+            {
                 match self.virtual_media_id(&id, &context.server).await {
                     Ok(virtual_id) => {
                         debug!("Replacing response array media ID {} -> {}", id, virtual_id);
@@ -237,7 +254,10 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
             return result;
         }
 
-        if context.rewrites_media_fields() && should_remap_map_key(&json_context.parent_path) {
+        if context.rewrites_media_fields()
+            && should_remap_map_key(&json_context.parent_path)
+            && is_remappable_map_key(&json_context.parent_path, &json_context.key)
+        {
             match self
                 .virtual_media_id(&json_context.key, &context.server)
                 .await
@@ -258,7 +278,11 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
             && RESPONSE_MEDIA_ID_FIELDS.contains(&json_context.key)
             && !is_legacy_unmapped_media_id_field(json_context)
         {
-            if let Some(id) = value.as_str().map(str::to_string) {
+            if let Some(id) = value
+                .as_str()
+                .filter(|id| is_mappable_media_id(&json_context.key, id))
+                .map(str::to_string)
+            {
                 match self.virtual_media_id(&id, &context.server).await {
                     Ok(virtual_id) => {
                         debug!(
@@ -307,6 +331,29 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
 
         result
     }
+}
+
+/// jellyfin-web fills these fields with its own play-queue keys
+/// (`playlistItem0`, `playlistItem1`, ...) rather than server IDs.
+/// `virtual_media_id` mints a mapping for any string, so without this check
+/// every queue key any client ever used becomes a permanent row in
+/// `media_mappings`, shared across all users and devices. Real playlist entry
+/// IDs issued by Jellyfin are ID-shaped. Requests are unaffected: an
+/// unmapped `playlistItem0` round-trips unchanged.
+static CLIENT_QUEUE_KEY_FIELDS: &[&str] = &["PlaylistItemId", "PlaylistItemIds"];
+
+fn is_mappable_media_id(field: &str, id: &str) -> bool {
+    !CLIENT_QUEUE_KEY_FIELDS
+        .iter()
+        .any(|queue_field| queue_field.eq_ignore_ascii_case(field))
+        || is_id_like(id)
+}
+
+/// Keys of an `Items` map are media IDs only in Jellyfin Enhanced's tag cache;
+/// in an ordinary item list the same parent holds field names (`Name`,
+/// `Type`, ...), which must never be minted into mappings.
+fn is_remappable_map_key(parent_path: &str, key: &str) -> bool {
+    !last_segment(parent_path).eq_ignore_ascii_case("Items") || is_id_like(key)
 }
 
 fn should_remap_map_value(parent_path: &str) -> bool {
@@ -363,6 +410,65 @@ fn strip_array_index(segment: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_cache_item_keys_are_remapped_but_item_list_fields_are_not() {
+        let id = "744f282f643dbfe56d1307ff3bb0240e";
+        // Jellyfin Enhanced tag cache: {"Items": {"<itemId>": {...}}}
+        assert!(should_remap_map_key("Items"));
+        assert!(is_remappable_map_key("Items", id));
+        // Fields of an ordinary Items[0] entry report the same parent.
+        for field in ["Name", "Type", "Genres", "ServerId", "Id"] {
+            assert!(should_remap_map_key("Items[0]"));
+            assert!(
+                !is_remappable_map_key("Items[0]", field),
+                "{field} must not be treated as a media ID"
+            );
+        }
+        // Other map-key parents keep upstream behaviour.
+        assert!(should_remap_map_key("Trickplay"));
+        assert!(is_remappable_map_key("Trickplay", "not-an-id"));
+        assert!(!should_remap_map_key("UserData"));
+        assert!(!should_remap_map_key("ProviderIds"));
+    }
+
+    #[test]
+    fn web_client_assets_are_not_rewritten() {
+        for path in [
+            "/web",
+            "/web/",
+            "/web/config.json",
+            "/Web/themes/dark/theme.css",
+        ] {
+            assert_eq!(
+                ResponseProcessingProfile::for_proxy_request(&hyper::Method::GET, path),
+                ResponseProcessingProfile::Disabled,
+                "{path}"
+            );
+        }
+        // Segment match, not a bare prefix.
+        for path in ["/webhooks/notify", "/Items/web"] {
+            assert_ne!(
+                ResponseProcessingProfile::for_proxy_request(&hyper::Method::GET, path),
+                ResponseProcessingProfile::Disabled,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn playlist_queue_keys_are_not_media_ids() {
+        for key in ["playlistItem0", "playlistItem1", "playlistItem12"] {
+            assert!(!is_mappable_media_id("PlaylistItemId", key));
+            assert!(!is_mappable_media_id("PlaylistItemIds", key));
+        }
+        assert!(is_mappable_media_id(
+            "PlaylistItemId",
+            "b1b9200a4a229b2986fffab3da94da62"
+        ));
+        // Other media-ID fields are issued by Jellyfin and stay unfiltered.
+        assert!(is_mappable_media_id("Id", "movie"));
+    }
 
     #[test]
     fn only_playlist_permission_reads_require_complete_json_processing() {

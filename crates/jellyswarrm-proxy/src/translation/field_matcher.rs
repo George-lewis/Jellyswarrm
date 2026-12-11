@@ -103,8 +103,13 @@ pub(crate) static MEDIA_ID_LIST_PARENT_FIELDS: LazyLock<FieldMatcher> =
 pub(crate) static MEDIA_ID_MAP_VALUE_FIELDS: LazyLock<FieldMatcher> =
     LazyLock::new(|| FieldMatcher::new(&["ImageTags"]));
 
+/// Map keys under these parents are media IDs. `Items` is Jellyfin
+/// Enhanced's tag cache (`{"Items": {"<itemId>": {...}}}`); because array
+/// indices are stripped from parent paths, the fields of an ordinary
+/// `Items[0]` list entry report the same parent, so `Items` keys are only
+/// remapped when they are ID-shaped (see `is_remappable_map_key`).
 pub(crate) static MEDIA_ID_MAP_KEY_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["Trickplay"]));
+    LazyLock::new(|| FieldMatcher::new(&["Trickplay", "Items"]));
 
 pub(crate) static MEDIA_ID_NESTED_MAP_KEY_FIELDS: LazyLock<FieldMatcher> =
     LazyLock::new(|| FieldMatcher::new(&["ImageBlurHashes"]));
