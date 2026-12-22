@@ -598,13 +598,19 @@ mod tests {
         let service = ClientSessionService::new(ConnectionHub::default());
         let id = service.ensure(&user(), "secret", None).await;
         service
-            .cache_media_response("secret", &json!({"Id":"item", "Name":"Movie", "Type":"Movie"}))
+            .cache_media_response(
+                "secret",
+                &json!({"Id":"item", "Name":"Movie", "Type":"Movie"}),
+            )
             .await;
         service.report(&id, false, &json!({"ItemId":"item"})).await;
         // The cache loses the entry while the session still shows the item.
         service
             .media_metadata
-            .invalidate(&(ClientSessionService::credential_hash("secret"), "item".into()))
+            .invalidate(&(
+                ClientSessionService::credential_hash("secret"),
+                "item".into(),
+            ))
             .await;
         service
             .report(&id, false, &json!({"ItemId":"item", "IsPaused":true}))
