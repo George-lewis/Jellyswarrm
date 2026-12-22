@@ -263,6 +263,16 @@ async fn playback_filters_use_latest_state_before_pagination() {
                 ResponseTemplate::new(200).set_body_json(json!({"TotalRecordCount":items.len(),"StartIndex":0,"Items":items}))
             }).with_priority(1).mount(upstream).await;
     }
+    // Resume asks each backend for its own resume feed instead of listing
+    // every copy (whole-library scans made the home row slow). A backend
+    // answers it with only its in-progress items.
+    for upstream in &f.upstreams {
+        Mock::given(method("GET")).and(wiremock::matchers::path_regex("^/(UserItems/Resume|Users/backend-user-[01]/Items/Resume)$"))
+            .respond_with(move |_: &wiremock::Request| {
+                let items = vec![json!({"Id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","Type":"Movie","Name":"Resumable","ProviderIds":{"Tmdb":"43"},"UserData":playback_data(123000000,false,Some("2026-10-11T11:00:00Z"))})];
+                ResponseTemplate::new(200).set_body_json(json!({"TotalRecordCount":items.len(),"StartIndex":0,"Items":items}))
+            }).with_priority(1).mount(upstream).await;
+    }
     for endpoint in [
         format!(
             "/Items?ParentId={}&Filters=IsResumable&Limit=1",

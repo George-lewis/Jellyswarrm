@@ -113,7 +113,15 @@ impl CatalogRequestPolicy {
                 .collect::<Vec<_>>();
             url.query_pairs_mut().clear().extend_pairs(pairs);
         }
-        if self.reconcile_playback && !self.playback_filters.is_empty() {
+        // Resume is the exception: each backend answers it from its own
+        // in-progress items. Listing every copy instead scanned whole
+        // libraries, and a large remote one made the home row take ~40 s.
+        // Trade-off: a movie resumable on one server and since finished on
+        // another still shows here.
+        if self.reconcile_playback
+            && !self.playback_filters.is_empty()
+            && self.endpoint != CatalogEndpoint::Resume
+        {
             // Fetch all copies before applying playback predicates. Otherwise a
             // newer completion can be hidden by an older resumable copy.
             let pairs = url
@@ -432,26 +440,23 @@ mod tests {
     }
 
     #[test]
-    fn resume_policy_lists_every_copy_and_keeps_unknown_parameters() {
-        for (path, expected) in [
-            ("/Users/u/Items/Resume", "/Users/u/Items"),
-            ("/jellyfin/UserItems/Resume", "/jellyfin/Items"),
-        ] {
-            let mut url =
-                url::Url::parse(&format!("http://localhost{path}?X-Future=a&X-Future=b")).unwrap();
+    fn resume_policy_asks_each_backend_for_its_own_resume_feed() {
+        for path in ["/Users/u/Items/Resume", "/jellyfin/UserItems/Resume"] {
+            let mut url = url::Url::parse(&format!(
+                "http://localhost{path}?Limit=12&MediaTypes=Video&X-Future=a&X-Future=b"
+            ))
+            .unwrap();
             let mut policy = CatalogRequestPolicy::from_url(&url);
             policy.reconcile_playback = true;
             policy.prepare_upstream(&mut url, true);
-            assert_eq!(url.path(), expected);
-            assert!(has_query_key(&url, &["Recursive"]));
+            assert_eq!(url.path(), path);
+            assert!(!has_query_key(&url, &["Recursive"]));
             assert_eq!(
                 url.query_pairs()
                     .filter(|(key, _)| key == "X-Future")
                     .count(),
                 2
             );
-            policy.prepare_upstream(&mut url, true);
-            assert_eq!(url.path(), expected);
         }
     }
 
