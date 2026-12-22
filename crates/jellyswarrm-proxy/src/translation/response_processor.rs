@@ -192,8 +192,23 @@ pub(crate) enum ResponseProcessingProfile {
     /// Jellyfin Enhanced's `/JellyfinEnhanced/bootstrap`: media IDs as usual,
     /// plus the payload's top-level `UserId` (see `remap_bootstrap_user`).
     PluginBootstrap,
+    /// Any other plugin route (see `PLUGIN_ROUTE_PREFIXES`): media IDs as
+    /// usual, but only ID-shaped values are ever minted into mappings.
+    PluginMedia,
     Disabled,
 }
+
+/// First path segments that belong to Jellyfin plugins rather than Jellyfin.
+/// Their payloads reuse `id`/`Id` for their own names and numbers: Enhanced's
+/// tag presets (`"id": "cinephile"`) and third-party numeric IDs. Jellyfin's
+/// own IDs are always UUID-shaped, so anything else there is not a media ID.
+static PLUGIN_ROUTE_PREFIXES: &[&str] = &[
+    "JellyfinEnhanced",
+    "TranscodeDownloader",
+    "PluginPages",
+    "IntroSkipper",
+    "CustomTabs",
+];
 
 impl ResponseProcessingProfile {
     pub(crate) fn for_proxy_request(method: &hyper::Method, path: &str) -> Self {
@@ -220,6 +235,12 @@ impl ResponseProcessingProfile {
             Self::PlaylistPermissions
         } else if method == hyper::Method::GET && is_plugin_bootstrap(&segments) {
             Self::PluginBootstrap
+        } else if segments.first().is_some_and(|first| {
+            PLUGIN_ROUTE_PREFIXES
+                .iter()
+                .any(|prefix| first.eq_ignore_ascii_case(prefix))
+        }) {
+            Self::PluginMedia
         } else {
             Self::BestEffortMedia
         }
@@ -227,6 +248,11 @@ impl ResponseProcessingProfile {
 
     pub(crate) fn requires_json(self) -> bool {
         matches!(self, Self::PlaylistPermissions)
+    }
+
+    /// Plugin payloads may only mint mappings for ID-shaped values.
+    pub(crate) fn requires_id_shape(self) -> bool {
+        matches!(self, Self::PluginBootstrap | Self::PluginMedia)
     }
 }
 
@@ -238,7 +264,12 @@ impl ResponseProcessingContext {
                 | ResponseProcessingProfile::BestEffortMedia
                 | ResponseProcessingProfile::PlaylistPermissions
                 | ResponseProcessingProfile::PluginBootstrap
+                | ResponseProcessingProfile::PluginMedia
         )
+    }
+
+    fn may_mint(&self, id: &str) -> bool {
+        !self.profile.requires_id_shape() || is_id_like(id)
     }
 }
 
@@ -264,7 +295,7 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
             let parent = last_segment(&json_context.parent_path);
             if let Some(id) = value
                 .as_str()
-                .filter(|id| is_mappable_media_id(parent, id))
+                .filter(|id| is_mappable_media_id(parent, id) && context.may_mint(id))
                 .map(str::to_string)
             {
                 match self.virtual_media_id(&id, &context.server).await {
@@ -280,7 +311,11 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
         }
 
         if context.rewrites_media_fields() && should_remap_map_value(&json_context.parent_path) {
-            if let Some(id) = value.as_str().map(str::to_string) {
+            if let Some(id) = value
+                .as_str()
+                .filter(|id| context.may_mint(id))
+                .map(str::to_string)
+            {
                 match self.virtual_media_id(&id, &context.server).await {
                     Ok(virtual_id) => {
                         debug!("Replacing response map media ID {} -> {}", id, virtual_id);
@@ -296,6 +331,7 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
         if context.rewrites_media_fields()
             && should_remap_map_key(&json_context.parent_path)
             && is_remappable_map_key(&json_context.parent_path, &json_context.key)
+            && context.may_mint(&json_context.key)
         {
             match self
                 .virtual_media_id(&json_context.key, &context.server)
@@ -320,7 +356,7 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
         {
             if let Some(id) = value
                 .as_str()
-                .filter(|id| is_mappable_media_id(&json_context.key, id))
+                .filter(|id| is_mappable_media_id(&json_context.key, id) && context.may_mint(id))
                 .map(str::to_string)
             {
                 match self.virtual_media_id(&id, &context.server).await {
@@ -554,6 +590,35 @@ mod tests {
     }
 
     #[test]
+    fn plugin_routes_only_mint_id_shaped_values() {
+        for (method, path) in [
+            (hyper::Method::GET, "/JellyfinEnhanced/public-config"),
+            (hyper::Method::GET, "/jellyfinenhanced/tag-presets"),
+            (hyper::Method::GET, "/JellyfinEnhanced/bootstrap/extra"),
+            (hyper::Method::POST, "/JellyfinEnhanced/bootstrap"),
+            (hyper::Method::GET, "/TranscodeDownloader/ClientScript"),
+        ] {
+            let profile = ResponseProcessingProfile::for_proxy_request(&method, path);
+            assert_eq!(
+                profile,
+                ResponseProcessingProfile::PluginMedia,
+                "{method} {path}"
+            );
+            assert!(profile.requires_id_shape());
+        }
+        assert!(ResponseProcessingProfile::PluginBootstrap.requires_id_shape());
+        for path in ["/Items", "/Users/u/Items/Latest", "/Sessions/Playing"] {
+            let profile = ResponseProcessingProfile::for_proxy_request(&hyper::Method::GET, path);
+            assert_eq!(
+                profile,
+                ResponseProcessingProfile::BestEffortMedia,
+                "{path}"
+            );
+            assert!(!profile.requires_id_shape());
+        }
+    }
+
+    #[test]
     fn only_enhanced_bootstrap_reads_use_the_bootstrap_profile() {
         for path in [
             "/JellyfinEnhanced/bootstrap",
@@ -567,17 +632,9 @@ mod tests {
             );
             assert!(!profile.requires_json());
         }
-        for (method, path) in [
-            (hyper::Method::POST, "/JellyfinEnhanced/bootstrap"),
-            (hyper::Method::GET, "/JellyfinEnhanced/public-config"),
-            (hyper::Method::GET, "/JellyfinEnhanced/bootstrap/extra"),
-            (hyper::Method::GET, "/Other/bootstrap"),
-        ] {
-            assert_eq!(
-                ResponseProcessingProfile::for_proxy_request(&method, path),
-                ResponseProcessingProfile::BestEffortMedia,
-                "{method} {path}"
-            );
-        }
+        assert_eq!(
+            ResponseProcessingProfile::for_proxy_request(&hyper::Method::GET, "/Other/bootstrap"),
+            ResponseProcessingProfile::BestEffortMedia
+        );
     }
 }

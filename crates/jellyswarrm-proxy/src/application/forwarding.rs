@@ -275,7 +275,8 @@ async fn translate_response(
         .process_response_json(
             &mut value,
             prepared.target.server(),
-            if status.is_success() {
+            // Plugin routes keep their ID-shape guard on error bodies too.
+            if status.is_success() || profile.requires_id_shape() {
                 profile
             } else {
                 ResponseProcessingProfile::BestEffortMedia
