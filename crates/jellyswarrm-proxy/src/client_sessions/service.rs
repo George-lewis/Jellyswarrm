@@ -10,6 +10,10 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 const SESSION_TTL_SECONDS: i64 = 30 * 60;
+/// Item metadata outlives a client session: a paused or long playback reports
+/// the same item for hours, and a replaced session must still find its title.
+/// Each lookup restarts the idle timer, so only unused entries expire.
+const MEDIA_METADATA_IDLE: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
 const JELLYFIN_MIN_DATE: &str = "0001-01-01T00:00:00.0000000Z";
 
 // Never derive Debug/Serialize: the credential is private and only used for local revocation checks.
@@ -80,7 +84,7 @@ impl ClientSessionService {
             connections,
             media_metadata: moka::future::Cache::builder()
                 .max_capacity(2048)
-                .time_to_live(std::time::Duration::from_secs(1800))
+                .time_to_idle(MEDIA_METADATA_IDLE)
                 .build(),
         }
     }
@@ -349,9 +353,23 @@ impl ClientSessionService {
                     .find(|(key, _)| key.eq_ignore_ascii_case("ItemId"))
             })
             .and_then(|(_, value)| value.as_str());
-        let metadata = if let (Some(item_id), Some(session)) = (reported_id, self.get(id).await) {
-            self.metadata_for_hash(session.credential_hash, item_id)
-                .await
+        let session = self.get(id).await;
+        let metadata = if let (Some(item_id), Some(session)) = (reported_id, &session) {
+            let cached = self
+                .metadata_for_hash(session.credential_hash, item_id)
+                .await;
+            // The session may still hold the title after the cache lost it; put it
+            // back so a replacement session for the same login can find it.
+            let held = &session.now_playing;
+            if cached.is_none()
+                && held["Id"].as_str() == Some(item_id)
+                && held.get("Name").is_some()
+            {
+                self.media_metadata
+                    .insert((session.credential_hash, item_id.to_owned()), held.clone())
+                    .await;
+            }
+            cached
         } else {
             None
         };
@@ -573,6 +591,41 @@ mod tests {
         let current = service.get(&id).await.unwrap();
         assert_eq!(current.now_playing["Name"], "The Old Grist Mill");
         assert_eq!(current.now_playing["Type"], "Episode");
+    }
+
+    #[tokio::test]
+    async fn replaced_sessions_keep_the_title_of_a_long_playback() {
+        let service = ClientSessionService::new(ConnectionHub::default());
+        let id = service.ensure(&user(), "secret", None).await;
+        service
+            .cache_media_response("secret", &json!({"Id":"item", "Name":"Movie", "Type":"Movie"}))
+            .await;
+        service.report(&id, false, &json!({"ItemId":"item"})).await;
+        // The cache loses the entry while the session still shows the item.
+        service
+            .media_metadata
+            .invalidate(&(ClientSessionService::credential_hash("secret"), "item".into()))
+            .await;
+        service
+            .report(&id, false, &json!({"ItemId":"item", "IsPaused":true}))
+            .await;
+        assert_eq!(service.get(&id).await.unwrap().now_playing["Name"], "Movie");
+        // A long pause outlives the session; the next report lands on a new one.
+        service
+            .entries
+            .write()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .last_activity = Utc::now() - Duration::seconds(SESSION_TTL_SECONDS + 1);
+        let replacement = service.ensure(&user(), "secret", None).await;
+        assert_ne!(replacement, id);
+        service
+            .report(&replacement, false, &json!({"ItemId":"item"}))
+            .await;
+        let current = service.get(&replacement).await.unwrap();
+        assert_eq!(current.now_playing["Name"], "Movie");
+        assert_eq!(current.now_playing["Type"], "Movie");
     }
 
     #[tokio::test]
